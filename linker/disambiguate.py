@@ -25,58 +25,103 @@ candidate set, in priority order):
 
 Returns: (chosen_candidate_dict_or_None, reason_token).
 """
+from neo4j import Driver
 
 
-# NER label -> set of KG labels that are directly type-compatible.
-# Learner extends this table for the full evaluation set; two seed entries
-# are provided as exemplars.
 NER_LABEL_TO_KG_TYPE: dict[str, set[str]] = {
     "PERSON": {"Author"},
     "ORG": {"Author"},
-    # TODO: extend NER_LABEL_TO_KG_TYPE with at minimum the following NER
-    # labels used in the dev/test splits: "GPE", "FOOD", "INGREDIENT",
-    # "TECHNIQUE". Refer to data/README.md for the gold-span NER
-    # label distribution and to the §2.1 schema labels (Recipe, Cuisine,
-    # Ingredient, Author, Technique).
+    "GPE": {"Cuisine"},
+    "FOOD": {"Cuisine", "Ingredient"},
+    "INGREDIENT": {"Ingredient"},
+    "TECHNIQUE": {"Technique"}
 }
 
-
-def disambiguate(
-    driver,
-    candidates_: list[dict],
-    ner_label: str,
-    doc_resolved: list,
-) -> tuple[dict | None, str]:
-    """Return (chosen_candidate_or_None, reason_token).
-
-    See the module docstring for the required signals and reason tokens.
-
-    Implementation guidance:
-      - Handle the trivial cases first (empty list, length-1 list).
-      - Apply the NER_LABEL_TO_KG_TYPE filter. If exactly one candidate
-        survives, return it with reason "resolved-by-type".
-      - For the hierarchical case, the load-bearing Cypher shape is:
-            MATCH (c:Entity {id: $cand_id})
-            MATCH (c)-[:SUBCLASS_OF*0..]->(ancestor:Entity)
-            RETURN collect(labels(ancestor)) AS ancestor_labels
-        Then check whether ancestor labels intersect the type-compatible
-        set. The "*0.." length means the candidate itself counts as a
-        depth-0 ancestor, so a direct match resolves here too.
-      - For co-occurrence, MATCH a 1-hop neighbourhood from each candidate
-        and count how many doc_resolved node ids appear in it. Highest
-        count wins; ties fall through to "nil-ambiguous".
+def disambiguate(driver: Driver, candidates_: list[dict], ner_label: str, doc_resolved: list) -> tuple[dict | None, str]:
     """
-    # TODO:
-    # 1. Empty candidates -> return (None, "nil-no-candidates").
-    # 2. Length-1 candidates -> return (candidates_[0], "resolved-unique").
-    # 3. Apply NER_LABEL_TO_KG_TYPE filter; on exactly one survivor return
-    #    (survivor, "resolved-by-type").
-    # 4. Apply hierarchical traversal via [:SUBCLASS_OF*0..] over driver;
-    #    on exactly one survivor return (survivor, "resolved-by-hierarchy").
-    # 5. Apply co-occurrence ranking against doc_resolved;
-    #    return (winner, "resolved-by-context") when there is a clear winner.
-    # 6. Otherwise return (None, "nil-ambiguous").
-    raise NotImplementedError(
-        "disambiguate() is not yet implemented — see the Reading's "
-        "Entity Linking and the Lab guide's Disambiguation Strategy section."
-    )
+    Disambiguates a list of candidates based on type compatibility, 
+    hierarchical traversal, and co-occurrence context.
+    """
+    if not candidates_:
+        return None, "nil-no-candidates"
+        
+   
+    if len(candidates_) == 1:
+        return candidates_[0], "resolved-unique"
+
+    compatible_types = NER_LABEL_TO_KG_TYPE.get(ner_label, set())
+
+    # -------------------------------------------------------------------------
+    # Signal 1 — NER -> KG label compatibility
+    # -------------------------------------------------------------------------
+    type_filtered_candidates = []
+    for cand in candidates_:
+       
+        if set(cand["labels"]).intersection(compatible_types):
+            type_filtered_candidates.append(cand)
+            
+    if len(type_filtered_candidates) == 1:
+        return type_filtered_candidates[0], "resolved-by-type"
+    elif len(type_filtered_candidates) > 1:
+     
+        surviving_candidates = type_filtered_candidates
+    else:
+        
+        surviving_candidates = candidates_
+
+    # -------------------------------------------------------------------------
+    # Signal 2 — Hierarchical type compatibility via [:SUBCLASS_OF*0..]
+    # -------------------------------------------------------------------------
+    hierarchy_filtered_candidates = []
+    hierarchy_query = """
+    MATCH (c:Entity {id: $cand_id})
+    MATCH (c)-[:SUBCLASS_OF*0..]->(ancestor:Entity)
+    RETURN collect(labels(ancestor)) AS ancestor_labels
+    """
+    
+    with driver.session() as session:
+        for cand in surviving_candidates:
+            res = session.run(hierarchy_query, cand_id=cand["id"])
+            record = res.single()
+            if record:
+                # تجميع كافة التسميات لكل الأسلاف في قائمة واحدة مفلطحة
+                all_ancestor_labels = set(lbl for labels_list in record["ancestor_labels"] for lbl in labels_list)
+                if all_ancestor_labels.intersection(compatible_types):
+                    hierarchy_filtered_candidates.append(cand)
+
+    if len(hierarchy_filtered_candidates) == 1:
+        return hierarchy_filtered_candidates[0], "resolved-by-hierarchy"
+    elif len(hierarchy_filtered_candidates) > 1:
+        surviving_candidates = hierarchy_filtered_candidates
+
+    resolved_ids = [res.predicted_node_id for res in doc_resolved if res.predicted_node_id is not None]
+    
+    if not resolved_ids:
+        return None, "nil-ambiguous"
+
+    context_query = """
+    MATCH (c:Entity {id: $cand_id})-[r]-(neighbor:Entity)
+    WHERE neighbor.id IN $resolved_ids
+    RETURN count(neighbor) AS overlap
+    """
+    
+    best_candidates = []
+    max_overlap = -1
+    
+    with driver.session() as session:
+        for cand in surviving_candidates:
+            res = session.run(context_query, cand_id=cand["id"], resolved_ids=resolved_ids)
+            record = res.single()
+            overlap = record["overlap"] if record else 0
+            
+            if overlap > max_overlap:
+                max_overlap = overlap
+                best_candidates = [cand]
+            elif overlap == max_overlap:
+                best_candidates.append(cand)
+
+   
+    if len(best_candidates) == 1 and max_overlap > 0:
+        return best_candidates[0], "resolved-by-context"
+        
+    return None, "nil-ambiguous"
